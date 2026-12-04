@@ -68,6 +68,41 @@ def parse_group(path) -> GroupInfo:
     return GroupInfo(raw, False, raw)
 
 
+def _lowpass_velocity(values: np.ndarray, cutoff_hz: float, fps: float,
+                      order: int = 4) -> np.ndarray:
+    """Zero-phase Butterworth low-pass filter applied segment-by-segment.
+
+    Operates on each contiguous run of non-NaN values independently so that
+    absent-fly gaps (NaN) do not bleed filtered signal into adjacent real frames.
+    Returns the input unchanged when cutoff_hz <= 0 or the segment is too short.
+    """
+    from scipy.signal import butter, filtfilt
+
+    values = np.asarray(values, dtype=float).copy()
+    nyq = fps / 2.0
+    if cutoff_hz <= 0 or cutoff_hz >= nyq:
+        return values
+
+    b, a = butter(order, cutoff_hz / nyq, btype="low")
+
+    # Locate contiguous non-NaN runs
+    present = ~np.isnan(values)
+    switches = np.diff(present.astype(np.int8), prepend=0, append=0)
+    starts = np.where(switches == 1)[0]
+    ends = np.where(switches == -1)[0]
+
+    for s, e in zip(starts, ends):
+        seg = values[s:e]
+        min_len = max(3 * order + 1, 15)  # filtfilt needs padlen >= 3*(max(len(a),len(b))-1)
+        if len(seg) >= min_len:
+            try:
+                values[s:e] = filtfilt(b, a, seg)
+            except ValueError:
+                pass  # segment still too short after check — leave as-is
+
+    return values
+
+
 def _smooth(values: np.ndarray, window: int, poly: int) -> np.ndarray:
     """Savitzky-Golay smooth a 1-D series, interpolating NaN gaps first.
 
@@ -100,6 +135,7 @@ def compute_track_kinematics(
     px_per_mm: float | None = None,
     smooth_window: int = 25,
     smooth_poly: int = 2,
+    velocity_lowpass_hz: float = 10.0,
 ) -> pd.DataFrame:
     """Compute per-frame kinematics for a single fly's track.
 
@@ -202,10 +238,26 @@ def compute_track_kinematics(
     heading_out = np.degrees(heading)
     heading_out[absent] = np.nan
 
+    # Velocity low-pass: zero-phase Butterworth applied segment-by-segment (absent
+    # frames act as natural boundaries so filtered signal does not bleed across gaps).
+    # Runs after unit conversion so the cutoff is in Hz regardless of px/mm calibration.
+    if velocity_lowpass_hz and velocity_lowpass_hz > 0:
+        forward   = _lowpass_velocity(forward,   velocity_lowpass_hz, fps)
+        lateral   = _lowpass_velocity(lateral,   velocity_lowpass_hz, fps)
+        speed     = _lowpass_velocity(speed,     velocity_lowpass_hz, fps)
+        rotational = _lowpass_velocity(rotational, velocity_lowpass_hz, fps)
+
     # Rectified backward speed: magnitude of motion against the body axis, 0 while
     # moving forward (NaN frames stay NaN). A dedicated, always-positive channel
     # for "how fast is the fly walking backward" (vs the signed forward_velocity).
     backward_speed = np.clip(-forward, 0.0, None)
+
+    # Forward bias: forward projection normalised by translational speed.
+    # Ranges −1 (pure backward) to +1 (pure forward); masked below a minimum speed
+    # so near-stationary frames don't dominate the ratio with noise.
+    _min_speed = 0.1 if px_per_mm else 2.0  # mm/s or px/s (≈0.1 mm/s at 26 px/mm)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        forward_bias = np.where(speed >= _min_speed, forward / speed, np.nan)
 
     return pd.DataFrame(
         {
@@ -218,6 +270,7 @@ def compute_track_kinematics(
             "speed": speed,
             "forward_velocity": forward,
             "backward_speed": backward_speed,
+            "forward_bias": forward_bias,
             "lateral_velocity": lateral,
             "rotational_velocity": rotational,
             "units": units,
@@ -230,6 +283,7 @@ def kinematics_for_h5(
     px_per_mm: float | None = None,
     smooth_window: int = 25,
     smooth_poly: int = 2,
+    velocity_lowpass_hz: float = 10.0,
     object_type: str = "fly",
 ) -> pd.DataFrame:
     """Load a cleaned analysis ``.h5`` and return tidy per-frame kinematics.
@@ -254,6 +308,7 @@ def kinematics_for_h5(
             px_per_mm=px_per_mm,
             smooth_window=smooth_window,
             smooth_poly=smooth_poly,
+            velocity_lowpass_hz=velocity_lowpass_hz,
         )
         track_id = obj.dataset["track_id"].iloc[0] if "track_id" in obj.dataset else None
         k.insert(0, "track", track_id)
@@ -301,6 +356,7 @@ def summarize_per_fly(tidy: pd.DataFrame) -> pd.DataFrame:
                 "frac_forward": float((fwd > 0).sum()) / n,
                 "frac_backward": float((fwd < 0).sum()) / n,
                 "mean_abs_rotational": g["rotational_velocity"].abs().mean(),
+                "mean_forward_bias": g["forward_bias"].mean() if "forward_bias" in g.columns else np.nan,
             }
         )
     return pd.DataFrame(rows)

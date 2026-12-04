@@ -145,6 +145,20 @@ Each scope directory contains:
 The full per-frame tidy table (`directional_velocity_frames.feather`) carries
 `sequence`, `stim_on`, `on_index`, `dt` for any further custom analysis.
 
+### Statistics (distribution-free)
+
+All stats avoid normality assumptions (`utils_behavior/sleap/stats.py`):
+- **Permutation tests** for group comparisons (PG line vs pooled control;
+  paired ON-vs-OFF), two-sided on a difference of means, **BH-corrected** across
+  the comparisons in a figure. Stars: `*` p<0.05, `**` p<0.01, `***` p<0.001.
+- **Percentile bootstrap CIs** for variability on line/point plots
+  (`timeseries_`, `psth_`, `per_pulse_`, `*_per_stim`) — mean ± 95% CI band.
+- **Boxplots** (`summary_`, `onoff_`) already show the distribution, so they get
+  **superimposed raw per-fly points** instead of a CI.
+
+Tunable via `--n-perm` (10000), `--n-boot` (1000), `--ci` (95), `--alpha`
+(0.05), `--seed` (0) for reproducibility.
+
 ## Cleanup of failed-attempt artifacts (done 2026-06-16)
 
 The one failed DLC attempt under

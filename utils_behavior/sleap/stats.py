@@ -15,6 +15,8 @@ Resampling is seeded (``numpy`` ``default_rng``) so figures are reproducible.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 
@@ -105,13 +107,15 @@ def bootstrap_ci_matrix(matrix, n_boot=1000, ci=95.0, seed=0):
     if M.ndim != 2:
         raise ValueError("matrix must be 2-D (n_units, n_points)")
     n = M.shape[0]
-    with np.errstate(invalid="ignore"):
+    with warnings.catch_warnings(), np.errstate(invalid="ignore"):
+        warnings.simplefilter("ignore", category=RuntimeWarning)  # all-NaN bins
         point = np.nanmean(M, axis=0) if n else np.full(M.shape[1], np.nan)
     if n <= 1:
         return point, point.copy(), point.copy()
     rng = np.random.default_rng(seed)
     boot = np.empty((n_boot, M.shape[1]))
-    with np.errstate(invalid="ignore"):
+    with warnings.catch_warnings(), np.errstate(invalid="ignore"):
+        warnings.simplefilter("ignore", category=RuntimeWarning)  # all-NaN bins
         for b in range(n_boot):
             idx = rng.integers(0, n, size=n)
             boot[b] = np.nanmean(M[idx], axis=0)

@@ -43,6 +43,7 @@ METRICS = {
     "forward_velocity": "Forward velocity (+fwd / -back)",
     "backward_speed": "Backward speed (rectified)",
     "rotational_velocity": "Rotational velocity",
+    "forward_bias": "Forward bias (fwd / speed)",
 }
 
 # Statistics config (distribution-free): permutation tests for group comparisons,
@@ -65,6 +66,11 @@ def _stars(p):
     if p is None or (isinstance(p, float) and np.isnan(p)):
         return ""
     return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else ""
+
+
+def _metric_yunit(metric, units):
+    """Y-axis unit label for a given metric."""
+    return {"rotational_velocity": "deg/s", "forward_bias": "(fwd/speed)"}.get(metric, units)
 
 
 # --------------------------------------------------------------------------- IO
@@ -115,6 +121,7 @@ def plot_summary(per_fly, metric, label, units, out_path):
         "forward_velocity": "mean_forward_velocity",
         "backward_speed": "mean_backward_speed_rect",
         "rotational_velocity": "mean_abs_rotational",
+        "forward_bias": "mean_forward_bias",
     }[metric]
     groups = order_groups(per_fly["group"].unique())
     data = [per_fly.loc[per_fly["group"] == g, col].dropna().to_numpy() for g in groups]
@@ -146,7 +153,7 @@ def plot_summary(per_fly, metric, label, units, out_path):
                         fontsize=11, color="black")
     ax.set_xticks(range(1, len(groups) + 1))
     ax.set_xticklabels(groups, rotation=90)
-    yunit = "deg/s" if metric == "rotational_velocity" else units
+    yunit = _metric_yunit(metric, units)
     ax.set_ylabel(f"{label} [{yunit}]" + (" (|.|)" if metric == "rotational_velocity" else ""))
     ax.set_title(f"Per-fly {label} by group (red = control; * = BH perm test vs pooled control)")
     ax.axhline(0, color="grey", lw=0.6)
@@ -183,7 +190,7 @@ def plot_timeseries(tidy, metric, label, units, out_path, bin_s=0.25, stim_on=No
     nrows = math.ceil(len(groups) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4 * ncols, 2.6 * nrows),
                              sharex=True, sharey=True, squeeze=False)
-    yunit = "deg/s" if metric == "rotational_velocity" else units
+    yunit = _metric_yunit(metric, units)
 
     for idx, g in enumerate(groups):
         ax = axes[idx // ncols][idx % ncols]
@@ -312,7 +319,7 @@ def onset_locked(sub, metric, on_iv, pre, post, bin_s):
             .reset_index().rename(columns={metric: "value"}))
 
 
-def plot_psth(agg, label, units, out_path, on_dur):
+def plot_psth(agg, label, yunit, out_path, on_dur):
     """Per-group onset-locked mean + bootstrap-CI band (pooled over pulses)."""
     if agg is None or agg.empty:
         return
@@ -333,7 +340,7 @@ def plot_psth(agg, label, units, out_path, on_dur):
         ax.fill_between(bins, lo, hi, color=color, alpha=0.25)
         ax.set_title(f"{g} (n={mat.shape[0]})", fontsize=9)
     fig.supxlabel("Time from stimulus onset (s)")
-    fig.supylabel(f"{label} [{units}]")
+    fig.supylabel(f"{label} [{yunit}]")
     fig.suptitle(f"{label} aligned to stimulus onset (mean +/- {int(SCFG['ci'])}% bootstrap CI; "
                  f"gold = ON; pooled over pulses)")
     fig.tight_layout()
@@ -366,34 +373,44 @@ def onset_locked_per_pulse(sub, metric, on_iv, pre, post, bin_s):
             .reset_index().rename(columns={metric: "value"}))
 
 
-def plot_psth_per_pulse(agg, label, units, out_path, on_dur, rot=False):
-    """Per-group onset-locked traces, one line per pulse colored by pulse number."""
+def plot_psth_per_pulse(agg, label, yunit, out_path, on_dur):
+    """Onset-locked traces on a 2D grid: rows = stimulation #, columns = genotype.
+
+    Each cell shows the mean onset-locked trace for one (group, pulse) combination.
+    Shared x/y axes let you scan down a column to see within-genotype adaptation, and
+    across a row to compare groups for the same pulse.
+    """
     if agg is None or agg.empty:
         return
     groups = order_groups(agg["group"].unique())
     pulses = sorted(int(p) for p in agg["pulse"].unique())
-    cmap = plt.get_cmap("viridis")
-    norm = plt.Normalize(min(pulses), max(pulses) if len(pulses) > 1 else min(pulses) + 1)
-    fig, axes = _facet_axes(groups)
-    for ax, g in zip(axes, groups):
-        gd = agg[agg["group"] == g]
-        ax.axvspan(0, on_dur, color="gold", alpha=0.15, lw=0)
-        ax.axvline(0, color="k", lw=0.5)
-        ax.axhline(0, color="grey", lw=0.5)
-        for p in pulses:
-            d = gd[gd["pulse"] == p].sort_values("rb")
-            if d.empty:
-                continue
-            ax.plot(d["rb"], d["value"], color=cmap(norm(p)), lw=1.0)
-        ax.set_title(g, fontsize=9)
-    yunit = "deg/s" if rot else units
-    fig.supxlabel("Time from stimulus onset (s)")
-    fig.supylabel(f"{label} [{yunit}]")
-    fig.suptitle(f"{label} onset-locked, per stimulation (color = pulse #; gold = ON)")
-    sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-    sm.set_array([])
-    cbar = fig.colorbar(sm, ax=axes[:len(groups)], fraction=0.025, pad=0.01)
-    cbar.set_label("pulse #")
+    n_groups, n_pulses = len(groups), len(pulses)
+
+    fig, axes = plt.subplots(
+        n_pulses, n_groups,
+        figsize=(2.5 * n_groups, 2.0 * n_pulses),
+        sharex=True, sharey=True, squeeze=False,
+    )
+
+    for row_i, p in enumerate(pulses):
+        for col_j, g in enumerate(groups):
+            ax = axes[row_i][col_j]
+            ax.axvspan(0, on_dur, color="gold", alpha=0.15, lw=0)
+            ax.axvline(0, color="k", lw=0.5)
+            ax.axhline(0, color="grey", lw=0.5)
+            color = "tab:red" if g in CONTROL_GROUPS else "tab:blue"
+            gd = agg[(agg["group"] == g) & (agg["pulse"] == p)].sort_values("rb")
+            if not gd.empty:
+                ax.plot(gd["rb"], gd["value"], color=color, lw=1.0)
+            if row_i == 0:
+                ax.set_title(g, fontsize=7)
+            if col_j == 0:
+                ax.set_ylabel(f"Stim {p}", fontsize=8)
+
+    fig.supxlabel("Time from stimulus onset (s)", fontsize=10)
+    fig.suptitle(f"{label} [{yunit}] — onset-locked per stimulation "
+                 f"(rows = stim #, cols = genotype; gold = ON window)", fontsize=10)
+    fig.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -417,7 +434,7 @@ def _ci_by_pulse(df, metric, pulses):
     return np.array(pts), np.array(los), np.array(his)
 
 
-def plot_per_pulse_trend(per_pulse, metric, label, units, out_path, rot=False):
+def plot_per_pulse_trend(per_pulse, metric, label, yunit, out_path):
     """Per-group mean + bootstrap-CI of a metric during each ON pulse vs pulse #,
     with the pooled control reference and a per-pulse permutation test vs control."""
     if per_pulse.empty:
@@ -458,7 +475,6 @@ def plot_per_pulse_trend(per_pulse, metric, label, units, out_path, rot=False):
                 ax.annotate(star, (pulse, max(hi[j], ctrl_hi[j] if ctrl_hi is not None else hi[j])),
                             ha="center", va="bottom", fontsize=10)
         ax.set_title(g, fontsize=9)
-    yunit = "deg/s" if rot else units
     fig.supxlabel("Stimulation (pulse #)")
     fig.supylabel(f"mean {label} during ON [{yunit}]")
     fig.suptitle(f"{label}: mean during each ON pulse +/- {int(SCFG['ci'])}% bootstrap CI "
@@ -569,6 +585,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("directional_velocity"), help="Where to write tables/figures")
     parser.add_argument("--smooth-window", type=int, default=25, help="Savitzky-Golay window (frames)")
     parser.add_argument("--smooth-poly", type=int, default=2, help="Savitzky-Golay polynomial order")
+    parser.add_argument("--velocity-lowpass-hz", type=float, default=10.0,
+                        help="Butterworth low-pass cutoff for velocity traces (Hz); 0 to disable. "
+                             "Removes tracking jitter while preserving behavioural dynamics. "
+                             "Default 10 Hz at 80 fps keeps all signals below ~0.1 s.")
     parser.add_argument("--bin-s", type=float, default=0.25, help="Time bin (s) for the time-series plots")
     parser.add_argument("--psth-pre", type=float, default=10.0, help="Seconds before pulse onset for onset-locked plots")
     parser.add_argument("--psth-post", type=float, default=70.0, help="Seconds after pulse onset for onset-locked plots")
@@ -632,7 +652,8 @@ def main():
     frames = []
     for i, f in enumerate(files, 1):
         df = kinematics_for_h5(f, px_per_mm=args.px_per_mm,
-                               smooth_window=args.smooth_window, smooth_poly=args.smooth_poly)
+                               smooth_window=args.smooth_window, smooth_poly=args.smooth_poly,
+                               velocity_lowpass_hz=args.velocity_lowpass_hz)
         if not df.empty:
             frames.append(df)
         if i % 25 == 0:
@@ -697,21 +718,22 @@ def main():
         plot_on_off(onoff, "forward", "Forward velocity", units, outdir / "onoff_forward.png")
 
         # Onset-locked averages (PSTH-style), per metric: pooled over pulses, plus
-        # the non-pooled per-pulse overlay (one trace per stimulation).
+        # the non-pooled per-pulse grid (rows = stim #, cols = genotype).
         for metric, label in METRICS.items():
+            yunit = _metric_yunit(metric, units)
             agg = onset_locked(sub, metric, on_iv, args.psth_pre, args.psth_post, args.bin_s)
-            plot_psth(agg, label, units, outdir / f"psth_{metric}.png", on_dur=60.0)
+            plot_psth(agg, label, yunit, outdir / f"psth_{metric}.png", on_dur=60.0)
             agg_pp = onset_locked_per_pulse(sub, metric, on_iv, args.psth_pre, args.psth_post, args.bin_s)
-            plot_psth_per_pulse(agg_pp, label, units, outdir / f"psth_per_pulse_{metric}.png",
-                                on_dur=60.0, rot=metric == "rotational_velocity")
+            plot_psth_per_pulse(agg_pp, label, yunit, outdir / f"psth_per_pulse_{metric}.png",
+                                on_dur=60.0)
 
         # Per-pulse scalar trend: mean of each metric during each ON pulse vs pulse #.
         pp = per_pulse_means(sub, list(METRICS.keys()))
         if not pp.empty:
             pp.to_feather(outdir / "per_pulse_means.feather")
             for metric, label in METRICS.items():
-                plot_per_pulse_trend(pp, metric, label, units, outdir / f"per_pulse_{metric}.png",
-                                     rot=metric == "rotational_velocity")
+                yunit = _metric_yunit(metric, units)
+                plot_per_pulse_trend(pp, metric, label, yunit, outdir / f"per_pulse_{metric}.png")
 
         # Path integrals per stimulation: PG lines vs pooled control, with
         # per-pulse permutation tests (BH-corrected).
